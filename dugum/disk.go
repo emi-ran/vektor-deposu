@@ -49,13 +49,32 @@ import (
 	"path/filepath"
 	"sync"
 
+	"golang.org/x/sys/unix"
+
 	"vektordeposu/vektor"
 )
 
 const (
 	metinBaslik = 16
 	vektorKayit = 8 + vektor.Bayt
+	parcaKayit  = 32_768
+	parcaBayt   = parcaKayit * vektorKayit
 )
+
+// Her eşlemenin bir depo referansı ve okuyucu başına bir referansı vardır.
+// Sayaçlar d.mu altında güncellenir. Eşlenmiş baytlar salt okunurdur.
+type vektorParcasi struct {
+	veri     []byte
+	referans int
+}
+
+func (p *vektorParcasi) birak() error {
+	p.referans--
+	if p.referans != 0 {
+		return nil
+	}
+	return unix.Munmap(p.veri)
+}
 
 type metinKonumu struct {
 	ofset   int64 // Metnin ilk baytı, başlıktan sonra.
@@ -69,6 +88,8 @@ type DiskDepo struct {
 	indeks        map[uint64]metinKonumu
 	son           int64 // metin.dat içindeki ilk boş ofset
 	yazmaHatasi   error
+	parcalar      []*vektorParcasi
+	kapali        bool
 }
 
 // Go'nun File.Sync metodu macOS'ta F_FULLFSYNC (ENOTSUP durumunda
@@ -97,7 +118,77 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 	if err := d.indeksiKur(); err != nil {
 		return nil, errors.Join(err, d.Kapat())
 	}
+	if err := d.eslemeyiGuncelle(); err != nil {
+		return nil, errors.Join(err, d.Kapat())
+	}
 	return d, nil
+}
+
+// Açılışta ve her yeni okuma öncesinde, yalnızca kalıcı kayıtları eşle.
+// Böylece iki okuma arasındaki yazmalar tek güncellemede görünür olur.
+// Çağıran d.mu yazma kilidini tutar veya depo henüz paylaşılmamıştır.
+func (d *DiskDepo) eslemeyiGuncelle() error {
+	toplam := int64(len(d.indeks)) * vektorKayit
+	i := len(d.parcalar)
+	if i > 0 && len(d.parcalar[i-1].veri) < parcaBayt {
+		i--
+	}
+	for ofset := int64(i) * parcaBayt; ofset < toplam; ofset += parcaBayt {
+		// 32768 * 1544 bayt, 4, 16 ve 64 KiB sayfalara hizalıdır.
+		boy := int(min(toplam-ofset, int64(parcaBayt)))
+		if i < len(d.parcalar) && len(d.parcalar[i].veri) == boy {
+			return nil
+		}
+		veri, err := unix.Mmap(int(d.vektor.Fd()), ofset, boy, unix.PROT_READ, unix.MAP_SHARED)
+		if err != nil {
+			return fmt.Errorf("vektor.dat mmap (ofset %d): %w", ofset, err)
+		}
+		yeni := &vektorParcasi{veri: veri, referans: 1}
+		if i == len(d.parcalar) {
+			d.parcalar = append(d.parcalar, yeni)
+		} else {
+			eski := d.parcalar[i]
+			d.parcalar[i] = yeni
+			if err := eski.birak(); err != nil {
+				return err
+			}
+		}
+		i++
+	}
+	return nil
+}
+
+// parcalariAl sabit bir görünüm döndürür. Okuyucu kilit tutmadan tarar
+// ve işi bittiğinde dönen bırakma fonksiyonunu bir kez çağırır.
+func (d *DiskDepo) parcalariAl() ([][]byte, func() error, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.kapali {
+		return nil, nil, os.ErrClosed
+	}
+	if err := d.eslemeyiGuncelle(); err != nil {
+		return nil, nil, err
+	}
+	parcalar := append([]*vektorParcasi(nil), d.parcalar...)
+	gorunum := make([][]byte, len(parcalar))
+	for i, p := range parcalar {
+		p.referans++
+		gorunum[i] = p.veri
+	}
+	birak := sync.OnceValue(func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return parcalariBirak(parcalar)
+	})
+	return gorunum, birak, nil
+}
+
+func parcalariBirak(parcalar []*vektorParcasi) error {
+	var hata error
+	for _, p := range parcalar {
+		hata = errors.Join(hata, p.birak())
+	}
+	return hata
 }
 
 // Yalnızca aynı sıradaki tam metin-vektör çiftlerini kabul et.
@@ -263,5 +354,11 @@ func (d *DiskDepo) Sayi() int {
 func (d *DiskDepo) Kapat() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return errors.Join(d.metin.Close(), d.vektor.Close())
+	if d.kapali {
+		return os.ErrClosed
+	}
+	d.kapali = true
+	err := parcalariBirak(d.parcalar)
+	d.parcalar = nil
+	return errors.Join(err, d.metin.Close(), d.vektor.Close())
 }
