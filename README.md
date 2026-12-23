@@ -2,7 +2,7 @@
 
 Sistem Programlama 2026–2027 dönem ödevinin şablon reposudur. Ödevin bütün
 ayrıntıları (mimari, görevler, testler, puanlama, takvim) ödev metninde
-anlatılmaktadır. Bu dosyada yalnızca şablonun nasıl çalıştırıldığı yer almaktadır.
+anlatılmaktadır. Aşağıda kurulum adımları ve Görev A için tasarım notları yer alıyor.
 
 ### 📄 [Ödev metni için tıklayınız](odev/ODEV-METNI.md)
 
@@ -51,6 +51,41 @@ git tag v1.0 && git push origin v1.0      # teslim
 | **Görev B:** shard koordinasyonu, katalog | `koordinator/yerlesim.go` | **★ sizin** |
 | Çökme testi scripti | `scripts/cokme-testi.sh` | **★ sizin** |
 | Geçici yerine-koyucular | `dugum/bellek.go`, `koordinator/basit_yerlesim.go` | hazır, sonra kullanılmayacak |
+
+### Görev A — Disk deposu ve savunma notları
+
+Disk deposunu açmak için `.env` içinde `DEPO=disk` seçilir. [DiskDepo](dugum/disk.go)
+her kaydın metnini ve vektörünü aynı ID ile iki ayrı dosyaya ekler.
+
+**Neden iki kez `fsync` çağırıyoruz?** Önce `metin.dat` dosyasına metni yazıp
+kalıcı hale getiriyoruz. Sonra aynı işlemi `vektor.dat` için yapıyoruz.
+Ancak iki işlem de başarılıysa ID'yi bellekteki indekse ekleyip başarı
+dönüyoruz. Aynı ID tekrar gelirse dosyalara ikinci kez yazmıyoruz.
+
+**İki yazma arasında süreç öldürülürse ne olur?** Örneğin ilk 10 kayıt
+tamamlandı, 11. metin yazıldı ama vektörü yarım kaldı. Açılışta ilk 10 çiftin
+ID'lerini ve metinlerin CRC32 değerlerini doğrulayıp indeksi yeniden kuruyoruz.
+Yarım vektörü ve eşleşmeyen 11. metni `ftruncate` ile kesiyoruz.
+CRC32 metin baytlarındaki bozulmayı denetler. Son çiftteki CRC veya ID
+uyuşmazlığında o çifti atıyoruz. Ortada uyuşmazlık varsa sonraki kayıtları
+korumak için duruyoruz. Bir dosya kayıpsa ve diğerinde veri varsa da açılışı
+durduruyoruz.
+
+**Arama sürerken nasıl yazabiliyoruz?** `mmap` ile dosyayı 32.768 kayıtlık
+parçalar halinde belleğe eşliyoruz. Bu boyutta her parça sayfa sınırında
+başlar. Yeni aramada yalnızca büyüyen son parçayı yeniden eşliyor ve varsa
+yeni parçaları ekliyoruz. Arama parçaların listesini alıp kilidi bırakır.
+Böylece yazma devam eder. Referans sayacı sayesinde eski eşlemeyi son okur
+işini bitirince kaldırırız.
+
+**Neden her parçanın ilk k sonucu yeterli?** Örneğin kendi parçasında 11.
+olan kaydın önünde zaten 10 kayıt vardır. Genel ilk 10'a da giremez.
+Eşit skorda küçük ID önce gelir. Yalnızca genel ilk k kaydın metnini
+indeksteki konumdan okuyoruz.
+
+[Yerel birim testleri](dugum/disk_test.go) depoyu tek başına sınar.
+[Küme testleri T2 ve T3](odev/ODEV-METNI.md#7-test-senaryoları) ayrıca
+`scripts/cokme-testi.sh` üzerinden çalıştırılmalıdır.
 
 ## 1. Gereksinimler
 
