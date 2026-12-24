@@ -115,6 +115,15 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 		return nil, err
 	}
 	d := &DiskDepo{metin: m, vektor: v, indeks: make(map[uint64]metinKonumu)}
+	// Yeni dosya adlarını da kalıcı kıl. Önceki açılış yarıda kalmış
+	// olabileceğinden iki dosya da mevcut olsa bile klasörü eşitle.
+	dizin, err := os.Open(klasor)
+	if err != nil {
+		return nil, errors.Join(err, d.Kapat())
+	}
+	if err := errors.Join(kaliciYap(dizin), dizin.Close()); err != nil {
+		return nil, errors.Join(fmt.Errorf("veri klasörü eşitlenemedi: %w", err), d.Kapat())
+	}
 	if err := d.indeksiKur(); err != nil {
 		return nil, errors.Join(err, d.Kapat())
 	}
