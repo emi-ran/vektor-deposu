@@ -1,50 +1,20 @@
 package dugum
 
-// ★★★ BU DOSYA SİZİN YAZACAĞINIZ KISIMDIR (Görev A: sistem çağrılarıyla diske yazma) ★★★
+// DiskDepo, bir düğümün kayıtlarını diskte saklar. Her kayıt iki dosyaya,
+// iki dosyada da aynı sırayla, sona eklenerek yazılır:
 //
-// DiskDepo, Depo arayüzünü (depo.go) diske yazarak gerçekleştirmektedir. Düğüm
-// "-depo disk" parametresiyle (docker-compose.yml'de DEPO=disk) bu depoyu kullanmaktadır.
-// Bütün ayrıntılar ödev dokümanının "Görev A" bölümündedir. Özet:
+//	metin.dat : ID (8 bayt) | metin uzunluğu (4) | CRC32 (4) | metin
+//	vektor.dat: ID (8 bayt) | 384 adet float32 (1536 bayt)
 //
-// DOSYALAR (veri klasöründe, ikisi de yalnızca sona ekleme ile yazılmaktadır):
-//
-//	metin.dat   [id: uint64][uzunluk: uint32][crc32: uint32][metin: uzunluk bayt]
-//	vektor.dat  [id: uint64][384 × float32]            (sabit 1544 bayt)
-//
-//	Bütün sayılar little-endian'dır. crc32, metin baytlarının IEEE CRC32 değeridir.
-//
-// KAYDET (yazma sırası değiştirilmemelidir):
-//
-//  1. metin.dat sonuna ekleyiniz → fsync
-//  2. vektor.dat sonuna ekleyiniz → fsync
-//  3. Ancak bundan sonra nil döndürünüz.
-//
-//	Aynı id ikinci kez gelirse diske yazmadan nil döndürünüz.
-//
-// AÇILIŞ (kill -9 sonrası kurtarma):
-//
-//  1. metin.dat'ı baştan okuyunuz, her kaydın CRC'sini doğrulayınız ve bellekte
-//     id → dosya ofseti haritasını kurunuz. Sondaki yarım ya da bozuk kaydı
-//     ftruncate ile kesiniz.
-//  2. vektor.dat boyutu 1544'ün katı değilse sondaki yarım kaydı kesiniz.
-//     (metin.dat'ta olmayan id'lerin vektörleri ne olacak? Kurgulayınız.)
-//  3. vektor.dat'ı mmap ile belleğe eşleyiniz.
-//
-// ARA:
-//
-//	mmap edilmiş vektor.dat üzerinde brute-force iç çarpım yapınız (vektor.IcCarpim,
-//	vektor.EnIyiK hazırdır). Dosya büyüdükçe eşlemenin nasıl genişletileceğini
-//	kurgulayınız ve README'de açıklayınız. Ara sürerken Kaydet gelebilmektedir.
-//
-// Kullanılabilecek paketler: os, syscall, golang.org/x/sys/unix, encoding/binary,
-// hash/crc32, sync. Hazır veritabanı kütüphanesi kullanılamaz.
+// Sayılar little-endian'dır. Metinlerin boyu değişir, vektör kayıtlarının
+// boyu ise sabittir (1544 bayt). Bu yüzden n. vektörün yeri hesapla bulunur.
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -55,143 +25,356 @@ import (
 )
 
 const (
-	metinBaslik = 16
-	vektorKayit = 8 + vektor.Bayt
-	parcaKayit  = 32_768
-	parcaBayt   = parcaKayit * vektorKayit
+	metinBaslikBoyu = 16              // ID + uzunluk + CRC32
+	vektorKayitBoyu = 8 + vektor.Bayt // ID + sayılar
+
+	// vektor.dat belleğe tek seferde değil, parçalar halinde eşlenir.
+	// mmap bir dosyayı ancak sayfa sınırından başlayarak eşleyebilir.
+	// 32768 kayıtlık parçalar her zaman sayfa sınırında başlar.
+	parcaKayitSayisi = 32_768
+	parcaBoyu        = parcaKayitSayisi * vektorKayitBoyu
 )
 
-// Her eşlemenin bir depo referansı ve okuyucu başına bir referansı vardır.
-// Sayaçlar d.mu altında güncellenir. Eşlenmiş baytlar salt okunurdur.
+// vektorParcasi, vektor.dat'ın belleğe eşlenmiş bir bölümüdür.
+//
+// kullananSayisi, bu eşlemeyi kaç yerin kullandığını sayar: deponun kendisi 1,
+// süren her arama da 1. Sayaç sıfır olunca eşleme kaldırılır (munmap).
+// Böylece bir arama okurken eşleme altından çekilmez.
+// Sayaç yalnızca depo.kilit yazma kilidi altında değiştirilir.
 type vektorParcasi struct {
-	veri     []byte
-	referans int
+	baytlar        []byte
+	kullananSayisi int
 }
 
 func (p *vektorParcasi) birak() error {
-	p.referans--
-	if p.referans != 0 {
+	p.kullananSayisi--
+	if p.kullananSayisi > 0 {
 		return nil
 	}
-	return unix.Munmap(p.veri)
+	return unix.Munmap(p.baytlar)
 }
 
-type metinKonumu struct {
-	ofset   int64 // Metnin ilk baytı, başlıktan sonra.
-	uzunluk uint32
-	crc     uint32
+// metinYeri, bir ID'nin metninin metin.dat içinde nerede olduğunu söyler.
+type metinYeri struct {
+	baslangic int64 // metnin ilk baytı (başlıktan sonrası)
+	uzunluk   uint32
+	crc       uint32
 }
 
 type DiskDepo struct {
-	mu            sync.RWMutex
-	metin, vektor *os.File
-	indeks        map[uint64]metinKonumu
-	son           int64 // metin.dat içindeki ilk boş ofset
-	yazmaHatasi   error
+	kilit         sync.RWMutex         // aşağıdaki alanları korur
+	metinDosyasi  *os.File             // metin.dat
+	vektorDosyasi *os.File             // vektor.dat
+	metinYerleri  map[uint64]metinYeri // ID -> metnin yeri (yalnızca bellekte)
+	metinBoyu     int64                // metin.dat'taki sağlam verinin boyu; yeni kayıt buradan başlar
+	yazmaHatasi   error                // bir yazma başarısız olduysa burada kalır
 	parcalar      []*vektorParcasi
 	kapali        bool
 }
 
-// Go'nun File.Sync metodu macOS'ta F_FULLFSYNC (ENOTSUP durumunda
-// fsync), Linux'ta fsync çağırır.
-func kaliciYap(f *os.File) error {
-	return f.Sync()
-}
-
+// AcDiskDepo klasördeki dosyaları açar (yoksa oluşturur), çökmeden kalan
+// yarım kaydı temizler ve indeksi yeniden kurar.
 func AcDiskDepo(klasor string) (*DiskDepo, error) {
 	if err := os.MkdirAll(klasor, 0o755); err != nil {
 		return nil, err
 	}
-	ac := func(ad string) (*os.File, error) {
-		return os.OpenFile(filepath.Join(klasor, ad), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	metinYolu := filepath.Join(klasor, "metin.dat")
+	vektorYolu := filepath.Join(klasor, "vektor.dat")
+	if err := dosyalariKontrolEt(metinYolu, vektorYolu); err != nil {
+		return nil, err
 	}
-	m, err := ac("metin.dat")
+
+	// O_APPEND: her Write dosyanın sonuna ekler.
+	const acmaSecenekleri = os.O_CREATE | os.O_RDWR | os.O_APPEND
+	metinDosyasi, err := os.OpenFile(metinYolu, acmaSecenekleri, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	v, err := ac("vektor.dat")
+	vektorDosyasi, err := os.OpenFile(vektorYolu, acmaSecenekleri, 0o600)
 	if err != nil {
-		m.Close()
+		metinDosyasi.Close()
 		return nil, err
 	}
-	d := &DiskDepo{metin: m, vektor: v, indeks: make(map[uint64]metinKonumu)}
-	// Yeni dosya adlarını da kalıcı kıl. Önceki açılış yarıda kalmış
-	// olabileceğinden iki dosya da mevcut olsa bile klasörü eşitle.
-	dizin, err := os.Open(klasor)
+	depo := &DiskDepo{metinDosyasi: metinDosyasi, vektorDosyasi: vektorDosyasi, metinYerleri: make(map[uint64]metinYeri)}
+
+	// Sırayla: klasörü diske eşitle, kayıtları doğrula, vektörleri eşle.
+	err = klasoruDiskeIsle(klasor)
+	if err == nil {
+		err = depo.kayitlariYukle()
+	}
+	if err == nil {
+		err = depo.parcalariGuncelle()
+	}
 	if err != nil {
-		return nil, errors.Join(err, d.Kapat())
+		return nil, errors.Join(err, depo.Kapat())
 	}
-	if err := errors.Join(kaliciYap(dizin), dizin.Close()); err != nil {
-		return nil, errors.Join(fmt.Errorf("veri klasörü eşitlenemedi: %w", err), d.Kapat())
-	}
-	if err := d.indeksiKur(); err != nil {
-		return nil, errors.Join(err, d.Kapat())
-	}
-	if err := d.eslemeyiGuncelle(); err != nil {
-		return nil, errors.Join(err, d.Kapat())
-	}
-	return d, nil
+	return depo, nil
 }
 
-// Açılışta ve her yeni okuma öncesinde, yalnızca kalıcı kayıtları eşle.
-// Böylece iki okuma arasındaki yazmalar tek güncellemede görünür olur.
-// Çağıran d.mu yazma kilidini tutar veya depo henüz paylaşılmamıştır.
-func (d *DiskDepo) eslemeyiGuncelle() error {
-	toplam := int64(len(d.indeks)) * vektorKayit
-	i := len(d.parcalar)
-	if i > 0 && len(d.parcalar[i-1].veri) < parcaBayt {
-		i--
+// dosyalariKontrolEt, dosyalardan yalnızca biri kaybolmuşsa açılışı durdurur.
+// Kayıp dosyayı boş oluştursaydık kurtarma, diğer dosyadaki bütün kayıtları
+// "eşi yok" diye silerdi. İlk açılışta ikisinin de olmaması normaldir.
+func dosyalariKontrolEt(metinYolu, vektorYolu string) error {
+	metinBilgi, err := os.Stat(metinYolu)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	for ofset := int64(i) * parcaBayt; ofset < toplam; ofset += parcaBayt {
-		// 32768 * 1544 bayt, 4, 16 ve 64 KiB sayfalara hizalıdır.
-		boy := int(min(toplam-ofset, int64(parcaBayt)))
-		if i < len(d.parcalar) && len(d.parcalar[i].veri) == boy {
-			return nil
-		}
-		veri, err := unix.Mmap(int(d.vektor.Fd()), ofset, boy, unix.PROT_READ, unix.MAP_SHARED)
-		if err != nil {
-			return fmt.Errorf("vektor.dat mmap (ofset %d): %w", ofset, err)
-		}
-		yeni := &vektorParcasi{veri: veri, referans: 1}
-		if i == len(d.parcalar) {
-			d.parcalar = append(d.parcalar, yeni)
-		} else {
-			eski := d.parcalar[i]
-			d.parcalar[i] = yeni
-			if err := eski.birak(); err != nil {
-				return err
-			}
-		}
-		i++
+	vektorBilgi, err := os.Stat(vektorYolu)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	// Dosya yoksa Stat'ın döndürdüğü bilgi nil olur.
+	if metinBilgi == nil && vektorBilgi != nil && vektorBilgi.Size() > 0 {
+		return errors.New("metin.dat eksik, vektor.dat korunuyor")
+	}
+	if vektorBilgi == nil && metinBilgi != nil && metinBilgi.Size() > 0 {
+		return errors.New("vektor.dat eksik, metin.dat korunuyor")
 	}
 	return nil
 }
 
-// parcalariAl sabit bir görünüm döndürür. Okuyucu kilit tutmadan tarar
-// ve işi bittiğinde dönen bırakma fonksiyonunu bir kez çağırır.
-func (d *DiskDepo) parcalariAl() ([][]byte, func() error, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.kapali {
-		return nil, nil, os.ErrClosed
+// Yeni oluşturulan bir dosyanın adı klasörde tutulur. Elektrik kesilirse
+// dosya kaybolmasın diye klasör de fsync edilir.
+func klasoruDiskeIsle(klasor string) error {
+	dizin, err := os.Open(klasor)
+	if err != nil {
+		return err
 	}
-	if err := d.eslemeyiGuncelle(); err != nil {
-		return nil, nil, err
+	if err := errors.Join(dizin.Sync(), dizin.Close()); err != nil {
+		return fmt.Errorf("veri klasörü eşitlenemedi: %w", err)
 	}
-	parcalar := append([]*vektorParcasi(nil), d.parcalar...)
-	gorunum := make([][]byte, len(parcalar))
-	for i, p := range parcalar {
-		p.referans++
-		gorunum[i] = p.veri
-	}
-	birak := sync.OnceValue(func() error {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		return parcalariBirak(parcalar)
-	})
-	return gorunum, birak, nil
+	return nil
 }
 
+// kayitlariYukle iki dosyayı baştan sona birlikte okur: n. metin ile n. vektör
+// aynı kayıttır.
+//
+// Kural:
+//   - Sondaki yarım kayıt ya da eşi yazılamamış kayıt kesilir. Kaydet o
+//     kayıt için hiç "başarılı" dememiştir, kaybolan bir söz yoktur.
+//   - CRC'si bozuk SON kayıt kesilir (ödev 5.3).
+//   - Ortadaki bozulmada ya da iki dosyadaki ID'ler farklıysa hiçbir şey
+//     silinmez, açılış hata verir. Buna insanın bakması gerekir.
+func (depo *DiskDepo) kayitlariYukle() error {
+	metinBilgi, err := depo.metinDosyasi.Stat()
+	if err != nil {
+		return err
+	}
+	vektorBilgi, err := depo.vektorDosyasi.Stat()
+	if err != nil {
+		return err
+	}
+
+	var vektorOfset int64
+	// İki dosyada da okunacak bir başlık ve tam bir vektör kaldıkça devam et.
+	for depo.metinBoyu+metinBaslikBoyu <= metinBilgi.Size() && vektorOfset+vektorKayitBoyu <= vektorBilgi.Size() {
+		var baslik [metinBaslikBoyu]byte
+		if _, err := depo.metinDosyasi.ReadAt(baslik[:], depo.metinBoyu); err != nil {
+			return err
+		}
+		var vektorKimligi [8]byte
+		if _, err := depo.vektorDosyasi.ReadAt(vektorKimligi[:], vektorOfset); err != nil {
+			return err
+		}
+
+		id := binary.LittleEndian.Uint64(baslik[0:8])
+		yer := metinYeri{
+			baslangic: depo.metinBoyu + metinBaslikBoyu,
+			uzunluk:   binary.LittleEndian.Uint32(baslik[8:12]),
+			crc:       binary.LittleEndian.Uint32(baslik[12:16]),
+		}
+		metinSonu := yer.baslangic + int64(yer.uzunluk)
+
+		if id != binary.LittleEndian.Uint64(vektorKimligi[:]) {
+			return fmt.Errorf("metin ve vektör ID uyuşmazlığı: metin ofseti %d", depo.metinBoyu)
+		}
+		if _, varMi := depo.metinYerleri[id]; varMi {
+			return fmt.Errorf("tekrarlanan kayıt: %d", id)
+		}
+
+		sonVektorMu := vektorOfset+vektorKayitBoyu == vektorBilgi.Size()
+		if metinSonu > metinBilgi.Size() {
+			// Metin yarım. Arkasında başka vektör varsa bu son kayıt değildir.
+			if !sonVektorMu {
+				return fmt.Errorf("geçersiz metin uzunluğu: id %d", id)
+			}
+			break
+		}
+
+		metin := make([]byte, yer.uzunluk)
+		if _, err := depo.metinDosyasi.ReadAt(metin, yer.baslangic); err != nil {
+			return err
+		}
+		if crc32.ChecksumIEEE(metin) != yer.crc {
+			if sonVektorMu && metinSonu == metinBilgi.Size() {
+				break
+			}
+			return fmt.Errorf("metin CRC hatası: id %d", id)
+		}
+
+		// Kayıt sağlam: indekse ekle ve sıradakine geç.
+		depo.metinYerleri[id] = yer
+		depo.metinBoyu = metinSonu
+		vektorOfset += vektorKayitBoyu
+	}
+
+	// Sağlam kayıtlardan sonra artan baytlar varsa kes. Önce vektör kesilir:
+	// kurtarma da yarıda kalırsa metin yine vektörden önde olur.
+	if vektorOfset < vektorBilgi.Size() {
+		if err := dosyaSonunuKes(depo.vektorDosyasi, vektorOfset); err != nil {
+			return err
+		}
+	}
+	if depo.metinBoyu < metinBilgi.Size() {
+		return dosyaSonunuKes(depo.metinDosyasi, depo.metinBoyu)
+	}
+	return nil
+}
+
+// dosyaSonunuKes dosyayı verilen boya kısaltır (ftruncate) ve diske eşitler.
+func dosyaSonunuKes(f *os.File, boy int64) error {
+	if err := f.Truncate(boy); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// yazVeDiskeIsle veriyi dosyanın sonuna yazar. Write veriyi yalnızca işletim
+// sisteminin önbelleğine koyar. Sync (fsync) diske ulaşmasını bekler.
+func yazVeDiskeIsle(f *os.File, kayit []byte) error {
+	if _, err := f.Write(kayit); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// Kaydet bir kaydı kalıcı olarak yazar. nil dönmesi "kayıt diskte" demektir.
+func (depo *DiskDepo) Kaydet(id uint64, metin string, vektorVerisi []byte) error {
+	depo.kilit.Lock() // aynı anda yalnızca bir yazma
+	defer depo.kilit.Unlock()
+	if depo.kapali {
+		return os.ErrClosed
+	}
+	// Koordinatör aynı isteği tekrar gönderirse ikinci kopya yazma.
+	if _, varMi := depo.metinYerleri[id]; varMi {
+		return nil
+	}
+	// Daha önce bir yazma başarısız olduysa dosyanın sonu yarım olabilir.
+	// Arkasına ekleme yapma. Düğüm yeniden açılınca kurtarma temizler.
+	if depo.yazmaHatasi != nil {
+		return depo.yazmaHatasi
+	}
+	if len(vektorVerisi) != vektor.Bayt {
+		return vektor.ErrBoyut
+	}
+	if uint64(len(metin)) > math.MaxUint32 {
+		return errors.New("metin uzunluğu uint32 sınırını aşıyor")
+	}
+
+	crc := crc32.ChecksumIEEE([]byte(metin))
+	metinKaydi := make([]byte, metinBaslikBoyu+len(metin))
+	binary.LittleEndian.PutUint64(metinKaydi[0:8], id)
+	binary.LittleEndian.PutUint32(metinKaydi[8:12], uint32(len(metin)))
+	binary.LittleEndian.PutUint32(metinKaydi[12:16], crc)
+	copy(metinKaydi[metinBaslikBoyu:], metin)
+
+	vektorKaydi := make([]byte, vektorKayitBoyu)
+	binary.LittleEndian.PutUint64(vektorKaydi[0:8], id)
+	copy(vektorKaydi[8:], vektorVerisi)
+
+	// Sıra önemli: önce metin, sonra vektör (ödev 5.2). Arada çökülürse
+	// açılışta vektörü olmayan son metin kesilir.
+	if err := yazVeDiskeIsle(depo.metinDosyasi, metinKaydi); err != nil {
+		depo.yazmaHatasi = err
+		return err
+	}
+	if err := yazVeDiskeIsle(depo.vektorDosyasi, vektorKaydi); err != nil {
+		depo.yazmaHatasi = err
+		return err
+	}
+
+	// İkisi de diske ulaştı. Kayıt ancak şimdi okuyanlara görünür.
+	depo.metinYerleri[id] = metinYeri{baslangic: depo.metinBoyu + metinBaslikBoyu, uzunluk: uint32(len(metin)), crc: crc}
+	depo.metinBoyu += int64(len(metinKaydi))
+	return nil
+}
+
+// Getir bir ID'nin metnini diskten okur. İkinci dönüş değeri "bulundu mu".
+func (depo *DiskDepo) Getir(id uint64) (string, bool, error) {
+	depo.kilit.RLock() // okuyanlar birbirini beklemez
+	defer depo.kilit.RUnlock()
+	if depo.kapali {
+		return "", false, os.ErrClosed
+	}
+	yer, ok := depo.metinYerleri[id]
+	if !ok {
+		return "", false, nil
+	}
+	// ReadAt (pread) verilen yerden okur, dosyanın ortak konumunu oynatmaz.
+	// Bu yüzden birden çok okuyan aynı dosyayı güvenle kullanabilir.
+	metin := make([]byte, yer.uzunluk)
+	if _, err := depo.metinDosyasi.ReadAt(metin, yer.baslangic); err != nil {
+		return "", false, err
+	}
+	if crc32.ChecksumIEEE(metin) != yer.crc {
+		return "", false, fmt.Errorf("metin CRC hatası: id %d", id)
+	}
+	return string(metin), true, nil
+}
+
+// parcalariGuncelle, vektor.dat'taki kalıcı kayıtların hepsini belleğe eşler.
+// Dosya büyüdüyse son (dolmamış) parça yeniden, yeni parçalar ilk kez eşlenir.
+// Çağıran depo.kilit yazma kilidini tutmalıdır (açılışta depo henüz paylaşılmamıştır).
+func (depo *DiskDepo) parcalariGuncelle() error {
+	toplam := int64(len(depo.metinYerleri)) * vektorKayitBoyu
+	for i := 0; int64(i)*parcaBoyu < toplam; i++ {
+		baslangic := int64(i) * parcaBoyu
+		boy := int(min(toplam-baslangic, parcaBoyu))
+		if i < len(depo.parcalar) && len(depo.parcalar[i].baytlar) == boy {
+			continue // bu parça güncel
+		}
+
+		baytlar, err := unix.Mmap(int(depo.vektorDosyasi.Fd()), baslangic, boy, unix.PROT_READ, unix.MAP_SHARED)
+		if err != nil {
+			return fmt.Errorf("vektor.dat mmap (ofset %d): %w", baslangic, err)
+		}
+		yeni := &vektorParcasi{baytlar: baytlar, kullananSayisi: 1}
+
+		if i == len(depo.parcalar) {
+			depo.parcalar = append(depo.parcalar, yeni)
+			continue
+		}
+		// Eski eşlemeyi depo artık kullanmıyor. Onu okuyan arama varsa
+		// eşleme, son arama bitene kadar açık kalır.
+		eski := depo.parcalar[i]
+		depo.parcalar[i] = yeni
+		if err := eski.birak(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parcalariAl aramaya o anki parçaların listesini verir ve her birinin
+// sayacını artırır. Arama bitince aynı liste parcalariBirak'a verilmelidir.
+func (depo *DiskDepo) parcalariAl() ([]*vektorParcasi, error) {
+	depo.kilit.Lock()
+	defer depo.kilit.Unlock()
+	if depo.kapali {
+		return nil, os.ErrClosed
+	}
+	if err := depo.parcalariGuncelle(); err != nil {
+		return nil, err
+	}
+	// Listenin kopyasını al: depo.parcalar sonradan değişebilir.
+	parcalar := append([]*vektorParcasi(nil), depo.parcalar...)
+	for _, p := range parcalar {
+		p.kullananSayisi++
+	}
+	return parcalar, nil
+}
+
+// parcalariBirak sayaçları azaltır. Çağıran depo.kilit yazma kilidini tutmalıdır.
 func parcalariBirak(parcalar []*vektorParcasi) error {
 	var hata error
 	for _, p := range parcalar {
@@ -200,174 +383,76 @@ func parcalariBirak(parcalar []*vektorParcasi) error {
 	return hata
 }
 
-// Yalnızca aynı sıradaki tam metin-vektör çiftlerini kabul et.
-// Ortadaki bozulmalarda sonraki kayıtları silmeden açılışı durdur.
-func (d *DiskDepo) indeksiKur() error {
-	m, err := d.metin.Stat()
-	if err != nil {
-		return err
+// Ara, sorguya en çok benzeyen k kaydı döndürür. Bütün vektörlere tek tek
+// bakar (brute force).
+func (depo *DiskDepo) Ara(sorgu []float32, k int) (sonuclar []vektor.Sonuc, hata error) {
+	if len(sorgu) != vektor.Boyut {
+		return nil, vektor.ErrBoyut
 	}
-	v, err := d.vektor.Stat()
-	if err != nil {
-		return err
+	if k <= 0 {
+		return nil, errors.New("k pozitif olmalıdır")
 	}
-	var baslik [metinBaslik]byte
-	var kimlik [8]byte
-	var vo int64
-	buf := make([]byte, 32*1024)
-	crc := crc32.NewIEEE()
-	for vo+vektorKayit <= v.Size() && d.son+metinBaslik <= m.Size() {
-		if _, err := d.metin.ReadAt(baslik[:], d.son); err != nil {
-			return err
-		}
-		if _, err := d.vektor.ReadAt(kimlik[:], vo); err != nil {
-			return err
-		}
-		id := binary.LittleEndian.Uint64(baslik[:8])
-		if id != binary.LittleEndian.Uint64(kimlik[:]) {
-			return fmt.Errorf("metin ve vektör ID uyuşmazlığı: metin ofseti %d", d.son)
-		}
-		if _, varMi := d.indeks[id]; varMi {
-			return fmt.Errorf("tekrarlanan kayıt: %d", id)
-		}
-		k := metinKonumu{
-			ofset:   d.son + metinBaslik,
-			uzunluk: binary.LittleEndian.Uint32(baslik[8:12]),
-			crc:     binary.LittleEndian.Uint32(baslik[12:]),
-		}
-		son := k.ofset + int64(k.uzunluk)
-		if son > m.Size() {
-			if vo+vektorKayit < v.Size() {
-				return fmt.Errorf("geçersiz metin uzunluğu: id %d", id)
+
+	// Kilit yalnızca parça listesini alırken tutulur. Tarama sürerken
+	// Kaydet çalışabilir.
+	parcalar, err := depo.parcalariAl()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		depo.kilit.Lock()
+		defer depo.kilit.Unlock()
+		hata = errors.Join(hata, parcalariBirak(parcalar))
+	}()
+
+	// 1. adım: her parçanın en iyi k kaydını aday olarak topla. Bir kayıt
+	// kendi parçasında ilk k'de değilse genelde de ilk k'ye giremez.
+	var adaylar []vektor.Sonuc
+	for _, parca := range parcalar {
+		puanlar := make([]vektor.Sonuc, 0, len(parca.baytlar)/vektorKayitBoyu)
+		for ofset := 0; ofset < len(parca.baytlar); ofset += vektorKayitBoyu {
+			kayit := parca.baytlar[ofset : ofset+vektorKayitBoyu]
+			id := binary.LittleEndian.Uint64(kayit[0:8])
+			sayilar, err := vektor.Coz(kayit[8:])
+			if err != nil {
+				return nil, err
 			}
-			break
+			puanlar = append(puanlar, vektor.Sonuc{ID: id, Skor: vektor.IcCarpim(sorgu, sayilar)})
 		}
-		crc.Reset()
-		n, err := io.CopyBuffer(crc, io.NewSectionReader(d.metin, k.ofset, int64(k.uzunluk)), buf)
+		adaylar = append(adaylar, vektor.EnIyiK(puanlar, k)...)
+	}
+
+	// 2. adım: adayların en iyi k'sini seç ve yalnızca onların metnini oku.
+	sonuclar = vektor.EnIyiK(adaylar, k)
+	for i := range sonuclar {
+		metin, bulundu, err := depo.Getir(sonuclar[i].ID)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if n != int64(k.uzunluk) {
-			return io.ErrUnexpectedEOF
+		if !bulundu {
+			return nil, fmt.Errorf("vektörün metni bulunamadı: id %d", sonuclar[i].ID)
 		}
-		if crc.Sum32() != k.crc {
-			if son < m.Size() || vo+vektorKayit < v.Size() {
-				return fmt.Errorf("metin CRC hatası: id %d", id)
-			}
-			break
-		}
-		d.indeks[id] = k
-		d.son = son
-		vo += vektorKayit
+		sonuclar[i].Metin = metin
 	}
-	// Önce vektörü kes. Kurtarma da yarıda kalırsa metin yine önde olur.
-	if vo != v.Size() {
-		if err := kuyruguKes(d.vektor, vo); err != nil {
-			return err
-		}
-	}
-	if d.son != m.Size() {
-		return kuyruguKes(d.metin, d.son)
-	}
-	return nil
+	return sonuclar, nil
 }
 
-func kuyruguKes(f *os.File, son int64) error {
-	if err := f.Truncate(son); err != nil {
-		return err
-	}
-	return kaliciYap(f)
+// Sayi depodaki kayıt sayısını döndürür.
+func (depo *DiskDepo) Sayi() int {
+	depo.kilit.RLock()
+	defer depo.kilit.RUnlock()
+	return len(depo.metinYerleri)
 }
 
-func ekleVeEsitle(f *os.File, kayit []byte) error {
-	if _, err := f.Write(kayit); err != nil {
-		return err
-	}
-	return kaliciYap(f)
-}
-
-func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, varMi := d.indeks[id]; varMi {
-		return nil
-	}
-	// Yarım yazılmış olabilecek bir kaydın arkasına yeni kayıt ekleme.
-	if d.yazmaHatasi != nil {
-		return d.yazmaHatasi
-	}
-	if len(v) != vektor.Bayt {
-		return vektor.ErrBoyut
-	}
-	if uint64(len(metin)) > uint64(^uint32(0)) {
-		return errors.New("metin uzunluğu uint32 sınırını aşıyor")
-	}
-
-	m := make([]byte, metinBaslik+len(metin))
-	copy(m[metinBaslik:], metin)
-	crc := crc32.ChecksumIEEE(m[metinBaslik:])
-	binary.LittleEndian.PutUint64(m[:8], id)
-	binary.LittleEndian.PutUint32(m[8:12], uint32(len(metin)))
-	binary.LittleEndian.PutUint32(m[12:16], crc)
-
-	var kayit [vektorKayit]byte
-	binary.LittleEndian.PutUint64(kayit[:8], id)
-	copy(kayit[8:], v)
-
-	if err := ekleVeEsitle(d.metin, m); err != nil {
-		d.yazmaHatasi = err
-		return err
-	}
-	if err := ekleVeEsitle(d.vektor, kayit[:]); err != nil {
-		d.yazmaHatasi = err
-		return err
-	}
-	d.indeks[id] = metinKonumu{d.son + metinBaslik, uint32(len(metin)), crc}
-	d.son += int64(len(m))
-	return nil
-}
-
-func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	k, ok := d.indeks[id]
-	if !ok {
-		return "", false, nil
-	}
-	// ReadAt, pread ile dosyanın ortak konumunu değiştirmeden okur.
-	b := make([]byte, metinBaslik+int(k.uzunluk))
-	if _, err := d.metin.ReadAt(b, k.ofset-metinBaslik); err != nil {
-		return "", false, err
-	}
-	if binary.LittleEndian.Uint64(b[:8]) != id || binary.LittleEndian.Uint32(b[8:12]) != k.uzunluk {
-		return "", false, fmt.Errorf("metin başlığı hatalı: id %d", id)
-	}
-	metin := b[metinBaslik:]
-	if binary.LittleEndian.Uint32(b[12:16]) != k.crc || crc32.ChecksumIEEE(metin) != k.crc {
-		return "", false, fmt.Errorf("metin CRC hatası: id %d", id)
-	}
-	return string(metin), true, nil
-}
-
-func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-	// TODO
-	return nil, ErrYapilmadi
-}
-
-func (d *DiskDepo) Sayi() int {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return len(d.indeks)
-}
-
-func (d *DiskDepo) Kapat() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.kapali {
+// Kapat dosyaları kapatır ve deponun eşlemelerini bırakır.
+func (depo *DiskDepo) Kapat() error {
+	depo.kilit.Lock()
+	defer depo.kilit.Unlock()
+	if depo.kapali {
 		return os.ErrClosed
 	}
-	d.kapali = true
-	err := parcalariBirak(d.parcalar)
-	d.parcalar = nil
-	return errors.Join(err, d.metin.Close(), d.vektor.Close())
+	depo.kapali = true
+	err := parcalariBirak(depo.parcalar)
+	depo.parcalar = nil
+	return errors.Join(err, depo.metinDosyasi.Close(), depo.vektorDosyasi.Close())
 }
