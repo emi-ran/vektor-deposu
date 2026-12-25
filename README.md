@@ -66,10 +66,12 @@ dönüyoruz. Aynı ID tekrar gelirse dosyalara ikinci kez yazmıyoruz.
 tamamlandı, 11. metin yazıldı ama vektörü yarım kaldı. Açılışta ilk 10 çiftin
 ID'lerini ve metinlerin CRC32 değerlerini doğrulayıp indeksi yeniden kuruyoruz.
 Yarım vektörü ve eşleşmeyen 11. metni `ftruncate` ile kesiyoruz.
-CRC32 metin baytlarındaki bozulmayı denetler. Son çiftteki CRC veya ID
-uyuşmazlığında o çifti atıyoruz. Ortada uyuşmazlık varsa sonraki kayıtları
-korumak için duruyoruz. Bir dosya kayıpsa ve diğerinde veri varsa da açılışı
-durduruyoruz.
+Kesilen kayıt için hiç onay dönülmediğinden bu güvenlidir.
+
+**Bozuk veri bulursak ne yapıyoruz?** CRC32 metin baytlarındaki bozulmayı
+denetler. CRC'si bozuk **son** kayıt kesilir. Ortadaki bozulmada ya da iki
+dosyadaki ID'ler farklıysa (son kayıtta bile) hiçbir şey silmeden açılışı
+durduruyoruz. Bir dosya kayıpsa ve diğerinde veri varsa da duruyoruz.
 
 **Arama sürerken nasıl yazabiliyoruz?** `mmap` ile dosyayı 32.768 kayıtlık
 parçalar halinde belleğe eşliyoruz. Bu boyutta her parça sayfa sınırında

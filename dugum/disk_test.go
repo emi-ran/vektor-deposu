@@ -271,6 +271,35 @@ func TestIdUyusmazligi(t *testing.T) {
 	}
 }
 
+func TestSonCiftIdUyusmazligi(t *testing.T) {
+	dizin := t.TempDir()
+	d, kapat := depoAc(t, dizin)
+	kaydet(t, d, 1, "ilk")
+	kaydet(t, d, 2, "son")
+	kapat()
+
+	// İki dosyada da tam olan son kaydın vektör ID'sini değiştir.
+	m := filepath.Join(dizin, "metin.dat")
+	v := filepath.Join(dizin, "vektor.dat")
+	metinler, vektorler := oku(t, m), oku(t, v)
+	binary.LittleEndian.PutUint64(vektorler[8+vektor.Bayt:], 99)
+	if err := os.WriteFile(v, vektorler, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	yeniden, err := dugum.AcDiskDepo(dizin)
+	if err == nil {
+		yeniden.Kapat()
+		t.Fatal("ID uyuşmazlığına rağmen depo açıldı")
+	}
+	if !strings.Contains(err.Error(), "ID uyuşmazlığı") {
+		t.Fatalf("ID uyuşmazlığı hatası bekleniyordu, alınan: %v", err)
+	}
+	if !bytes.Equal(metinler, oku(t, m)) || !bytes.Equal(vektorler, oku(t, v)) {
+		t.Fatal("Son çiftteki uyuşmazlıkta dosyalar değiştirildi")
+	}
+}
+
 func TestFazlaMetinKesilir(t *testing.T) {
 	// Son metin tamamlanmış, vektör henüz yazılmamış.
 	fazlaKayitDene(t, "vektor.dat")
