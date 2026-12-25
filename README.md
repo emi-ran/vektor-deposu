@@ -35,6 +35,17 @@ git push origin main
 git tag v1.0 && git push origin v1.0      # teslim
 ```
 
+## İş bölümü
+
+Ödevdeki [dört kişilik iş bölümü](odev/ODEV-METNI.md) esas alınmıştır. Görev takibi: [proje panosu](https://github.com/users/emi-ran/projects/2).
+
+| Üye | Kod | Test | Ölçüm |
+|---|---|---|---|
+| Emirkan Çelik | Görev A: dosya biçimi, yazma sırası, `fsync`, kurtarma. Görev B: `katalog.log` | Kurtarma testleri, T3 (düğüm tarafı), T4 | M2 |
+| Emirhan Çetinkaya | Görev A: `mmap` ile arama; 1 milyon kayıt programı | T5 | M1 |
+| Elif Gültek | Görev B: shard haritası, kopyalar, düğüm ölünce okuma, paralel arama | T1 ve dağılım hesabı | `STATS` dağılımı |
+| Efe Can Turan | `scripts/cokme-testi.sh` | T2, T3 (betik) | M3 |
+
 ## İçindekiler
 
 | Bileşen | Dosya | Durum |
