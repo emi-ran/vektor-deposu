@@ -352,6 +352,119 @@ ve `Sor` sonuçlarında yer almadığını doğrular.
 [Katalog testleri](koordinator/katalog_test.go) Linux'ta
 `go test ./koordinator -run TestKatalog -count=1 -v` ile çalıştırılabilir.
 
+### T2 ve T3 — `scripts/cokme-testi.sh` (Efe Can Turan)
+
+**İki test de geçti:** bir düğüm öldürüldüğünde `OK` almış hiçbir kayıt kaybolmadı.
+
+```bash
+bash scripts/cokme-testi.sh       # ikisi de; yalnızca biri için sonuna t2 ya da t3
+T2_SORULAR=sorular.txt bash scripts/cokme-testi.sh t2     # 20 soruyu dosyadan alır
+```
+
+Betik `cokme-testi` adlı ayrı bir Compose projesinde, boş disklerle 5 düğüm
+açar (`DEPO=disk`, `KOPYA=2`, `YERLESIM=shard`, `sahte-embedder`) ve iş bitince
+bu projeyi siler. Her test için `GECTI` ya da `KALDI` basar. Biri kalırsa çıkış
+kodu 1'dir.
+
+**T2 nasıl çalışır?** 10.000 kayıt eklenir, dağılım kontrol edilir ve 20
+sorunun `ASK 10` sonuçları saklanır. Rastgele bir düğüm `kill -9` ile öldürülür.
+Düğüm kapalıyken 10.000 metin `GET` ile okunup beklenenle birebir
+karşılaştırılır. 20 soru yeniden sorulur, ID, skor ve metinler aynı kalmalıdır.
+
+**T3 nasıl çalışır?** 8.000 `ADD` gönderilirken rastgele bir düğüm öldürülür ve
+aynı diskle yeniden başlatılır. Yük bitince `OK` almış her kayıt okunur. Bu
+kayıtlar öbür kopyadan da gelebileceği için geri gelen düğüm ayrıca sınanır:
+diğer dört düğüm kapatılır ve çökmeden önceki kayıtlar yalnızca ondan okunur.
+
+**Hangi kaydın `OK` aldığını nereden biliyoruz?** Bir bağlantıda cevaplar
+komutlarla aynı sırada gelir. Bu yüzden n. cevap n. komutundur.
+
+| Test | Kontrol | Sonuç (1 Ocak 2027) |
+|---|---|---|
+| T2 | 10.000 `ADD` | 10.000 `OK` |
+| T2 | Dağılım (ölçüt 3.200–4.800) | 4.018 / 4.034 / 4.060 / 3.961 / 3.927 |
+| T2 | `dugum-4` kapalıyken 10.000 `GET` | 10.000 doğru |
+| T2 | 20 sorunun `ASK 10` sonuçları | hepsi aynı (`5/5` → `4/4`) |
+| T3 | `dugum-5` yük sürerken öldürüldü | o ana kadar 1.365 `OK` alınmıştı |
+| T3 | 8.000 `ADD` | 8.000 `OK` |
+| T3 | `OK` almış kayıtlar | 8.000/8.000 doğru |
+| T3 | Geri gelen düğüm | aynı kimlikle açıldı, eski kayıtları 530/530 doğru |
+
+Hocanın 20 sabit sorgusu henüz paylaşılmadığı için T2'yi kendi 20 sorumuzla
+çalıştırdık. Kullanılan makine aşağıda, M3 bölümündedir.
+
+### M3 — Bir düğümün sistem çağrıları (Efe Can Turan)
+
+**Düğüm 1.000 `Kaydet` için üç turda da tam 2.000 `fsync` yaptı:** her kayıtta
+biri `metin.dat`, biri `vektor.dat` için. Sayıca en çok görülen çağrılar ise
+diskten değil, Go çalışma zamanından ve ağdan geliyor.
+
+**Yöntem.** 5 düğüm ve `R=2` ile bir düğüm kayıtların yalnızca %40 kadarını
+alır. Düğümün tam 1.000 `Kaydet` işlemesi için tek disk düğümü ve `KOPYA=1`
+kullandık. Her turu boş bir kümede çalıştırdık. Bu ayarları veren `m3.yml`:
+
+```yaml
+services:
+  koordinator:
+    environment: {KOPYA: "1", YERLESIM: shard}
+    ports: !reset []
+```
+
+```bash
+export COMPOSE_PROJECT_NAME=m3 COMPOSE_FILE=docker-compose.yml:m3.yml
+export DUGUM_SAYISI=1 DEPO=disk EMBEDDER=sahte-embedder URETICI=
+docker compose up --build -d koordinator dugum
+bash scripts/strace-dugum.sh 1 sh -ec 'yuk ekle -n 1000 -es 1 && yuk sor -n 100 -k 10 -es 1'
+docker compose down -v      # sonraki tur yine boş kümeyle başlar
+```
+
+Her turda 1.000 ADD `OK` aldı, 100 ASK `1/1` cevapla döndü ve `STATS`
+düğümdeki kayıt sayısını 0'dan 1.000'e çıkmış gösterdi.
+
+**Makine.** Intel Core i7-13620H, 15,7 GiB bellek (WSL2'ye 7,6 GiB), Samsung
+NVMe SSD, Windows 11 Pro, Docker Desktop 29.10.2 (WSL2 çekirdeği 6.18).
+
+**Sonuç** (`strace -c -f`, çağrı sayıları; 50'den az görülenler tabloda yok)
+
+| Sistem çağrısı | Tur 1 | Tur 2 | Tur 3 | Ortalama |
+|---|---:|---:|---:|---:|
+| `nanosleep` | 54.300 | 57.119 | 56.102 | 55.840 |
+| `futex` | 19.918 | 19.701 | 19.616 | 19.745 |
+| `epoll_pwait` | 12.512 | 12.636 | 12.556 | 12.568 |
+| `read` | 10.105 | 10.214 | 10.125 | 10.148 |
+| `write` | 7.120 | 7.146 | 7.131 | 7.132 |
+| `pread64` | 2.016 | 2.019 | 2.016 | 2.017 |
+| `fsync` | 2.000 | 2.000 | 2.000 | 2.000 |
+| `sched_yield` | 269 | 94 | 183 | 182 |
+| `getpid`, `tgkill`, `rt_sigreturn` (her biri) | 101 | 116 | 93 | 103 |
+| `madvise` | 60 | 54 | 43 | 52 |
+| **Bütün çağrılar** | 108.722 | 111.464 | 110.185 | 110.124 |
+
+**Yorum**
+
+- **`fsync` (2.000):** `Kaydet` önce `metin.dat`, sonra `vektor.dat` dosyasına
+  yazar ve her yazmadan sonra `fsync` bekler. 1.000 × 2 = 2.000. `Ara` ve
+  `Getir` diske yazmadığı için bu sayıyı değiştirmez.
+- **`pread64` (~2.017):** Metinler bu çağrıyla okunur. Koordinatör her
+  `Kaydet`ten sonra metni geri okuyup karşılaştırır (1.000). Her `Ara` da
+  bulduğu 10 kaydın metnini okur (100 × 10 = 1.000). Kalan ~17 çağrının
+  kaynağını ayırmadık.
+- **`write` (~7.132):** 2.000'i iki veri dosyasına yapılan yazmadır. Kalanı
+  çoğunlukla gRPC cevaplarının ağ soketine yazılmasıdır.
+- **`read` (~10.148) ve `epoll_pwait` (~12.568):** gRPC isteklerinin soketten
+  okunması ve yeni veri beklenmesidir. `read` çağrılarının yaklaşık yarısı
+  hata döndü. Bu beklenen bir durumdur: Go soketi bloklamadan okur, veri
+  yoksa `EAGAIN` alır ve `epoll_pwait` ile bekler.
+- **`futex` ve `nanosleep`:** Go çalışma zamanının iş parçacıklarını uyutup
+  uyandırmasıdır. Kayıt sayısından çok geçen süreye bağlıdır.
+- **Vektörler neden `read` ile okunmuyor?** `Ara`, `vektor.dat` dosyasını
+  `mmap` ile belleğe eşler. 100 arama boyunca dosya büyümediği için eşleme
+  yenilenmez. Bu yüzden `mmap` turda yalnızca ~25 kez görüldü.
+
+Sayılar yalnızca depolama düğümüne aittir, koordinatörün `katalog.log` için
+yaptığı `fsync` burada yoktur. `strace` programı yavaşlattığı için bu
+ölçümden hız sonucu çıkarmadık.
+
 ## 1. Gereksinimler
 
 - Docker Desktop (Windows, macOS) ya da Docker Engine (Linux)
