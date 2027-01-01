@@ -420,6 +420,17 @@ func (depo *DiskDepo) Ara(sorgu []float32, k int) (sonuclar []vektor.Sonuc, hata
 	return depo.metinleriEkle(vektor.EnIyiK(adaylar, k))
 }
 
+// icCarpim, vektor.IcCarpim yerine kullanılır: Go, `t += a[i]*b[i]` ifadesini
+// arm64'te FMA'ya birleştirip amd64'ten farklı yuvarlayabilir. Açık float32
+// dönüşümü birleştirmeyi engeller; silinirse iki mimaride skorlar ayrışır.
+func icCarpim(a, b []float32) float32 {
+	var t float32
+	for i := range a {
+		t += float32(a[i] * b[i])
+	}
+	return t
+}
+
 // parcayiTara, vektor.dat'tan alınmış bir bayt dizisindeki her kaydı puanlar ve
 // en iyi k tanesini döndürür.
 func parcayiTara(baytlar []byte, sorgu []float32, k int) ([]vektor.Sonuc, error) {
@@ -431,7 +442,7 @@ func parcayiTara(baytlar []byte, sorgu []float32, k int) ([]vektor.Sonuc, error)
 		if err != nil {
 			return nil, err
 		}
-		puanlar = append(puanlar, vektor.Sonuc{ID: id, Skor: vektor.IcCarpim(sorgu, sayilar)})
+		puanlar = append(puanlar, vektor.Sonuc{ID: id, Skor: icCarpim(sorgu, sayilar)})
 	}
 	return vektor.EnIyiK(puanlar, k), nil
 }

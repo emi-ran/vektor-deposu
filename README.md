@@ -85,6 +85,11 @@ olan kaydın önünde zaten 10 kayıt vardır. Genel ilk 10'a da giremez.
 Eşit skorda küçük ID önce gelir. Yalnızca genel ilk k kaydın metnini
 indeksteki konumdan okuyoruz.
 
+**İç çarpım neden `dugum/` içinde ayrı?** Go, `t += a[i] * b[i]` ifadesini
+arm64'te FMA'ya birleştirip amd64'ten farklı yuvarlayabildiği için `DiskDepo`
+araması `t += float32(a[i] * b[i])` kullanan yerel `icCarpim` fonksiyonunu
+çağırır; böylece T2'de düğüm ölünce `ASK` skorları iki mimaride de aynı kalır.
+
 [Yerel birim testleri](dugum/disk_test.go) depoyu tek başına sınar.
 [Küme testleri T2 ve T3](odev/ODEV-METNI.md#7-test-senaryoları) ayrıca
 `scripts/cokme-testi.sh` ile çalıştırılır (sonuçlar 4. bölümde).

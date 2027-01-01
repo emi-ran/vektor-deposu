@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -439,5 +440,28 @@ func TestVektorYenidenAcilincaBaytlarKorunur(t *testing.T) {
 	}
 	if !bytes.Equal(kayit[8:], beklenen) {
 		t.Fatal("Yeniden açılışta vektör baytları ilk yazılan değerle uyuşmuyor")
+	}
+}
+
+func TestIcCarpimFMABirlesmez(t *testing.T) {
+	d, _ := depoAc(t, t.TempDir())
+	// i=0 sonrası t = -(1 + 2^-22). i=1'de (1 + 2^-23)^2 = 1 + 2^-22 + 2^-46.
+	// Ayrı yuvarlamada sonuç 0; arm64 FMA birleştirmesinde 2^-46 olur.
+	sorgu := make([]float32, vektor.Boyut)
+	kayit := make([]float32, vektor.Boyut)
+	sorgu[0], kayit[0] = math.Float32frombits(0x3f800002), -1
+	sorgu[1], kayit[1] = math.Float32frombits(0x3f800001), math.Float32frombits(0x3f800001)
+	if err := d.Kaydet(1, "fma", vektor.Kodla(kayit)); err != nil {
+		t.Fatal(err)
+	}
+	sonuclar, err := d.Ara(sorgu, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sonuclar) != 1 {
+		t.Fatalf("sonuç sayısı %d, beklenen 1", len(sonuclar))
+	}
+	if got := math.Float32bits(sonuclar[0].Skor); got != 0 {
+		t.Fatalf("skor = %g (0x%08x), beklenen 0 (0x00000000)", sonuclar[0].Skor, got)
 	}
 }
