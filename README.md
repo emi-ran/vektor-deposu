@@ -686,7 +686,20 @@ komutlarla aynı sırada gelir. Bu yüzden n. cevap n. komutundur.
 Hocanın 20 sabit sorgusu henüz paylaşılmadığı için T2'yi kendi 20 sorumuzla
 çalıştırdık. Kullanılan makine M3 bölümündedir.
 
-### T3 öncesi düğüm kurtarma provası, R=1 (Emirkan Çelik)
+### Düğüm kurtarma — T3 doğrulaması ve tek kopyalı prova (Emirkan Çelik)
+
+**T3 tekrarı (R=2).** `0b71123` sürümünde macOS ve Docker Desktop üzerinde
+`bash scripts/cokme-testi.sh t3` komutunu çalıştırdım. Betiğin kullandığı
+`split` için GNU Coreutils'i `PATH` başına aldım. Beş disk düğümü ve
+`YERLESIM=shard` ile yük sürerken betik 258 `OK` yanıtı saydı ve
+`dugum-2` sürecini `SIGKILL` ile durdurdu. Düğüm aynı kimlikle geri döndü.
+8.000 eklemenin tamamı `OK` aldı ve 8.000 `GET` beklenen metni döndürdü.
+
+İlk okumaları diğer kopya da karşılayabilirdi. Bu yüzden betik diğer dört
+düğümü durdurdu. İlk 258 kayıttan katalogda `dugum-2` üzerinde kopyası
+bulunan 168 kaydın **168'i de** yalnızca geri gelen düğümden doğru okundu.
+
+#### T3 öncesi düğüm kurtarma provası (R=1)
 
 **İki deneyde de düğüm yeniden açıldı ve onay alan tüm metinler doğru okundu.**
 `YERLESIM=basit` tek kopya kullandığı için `KOPYA=2` ayarına rağmen deneyler
