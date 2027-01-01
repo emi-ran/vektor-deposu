@@ -688,16 +688,18 @@ Hocanın 20 sabit sorgusu henüz paylaşılmadığı için T2'yi kendi 20 sorumu
 
 ### Düğüm kurtarma — T3 doğrulaması ve tek kopyalı prova (Emirkan Çelik)
 
-**T3 tekrarı (R=2).** `0b71123` sürümünde macOS ve Docker Desktop üzerinde
+**T3 tekrarı (R=2).** `36bc581` sürümünde macOS ve Docker Desktop üzerinde
 `bash scripts/cokme-testi.sh t3` komutunu çalıştırdım. Betiğin kullandığı
 `split` için GNU Coreutils'i `PATH` başına aldım. Beş disk düğümü ve
-`YERLESIM=shard` ile yük sürerken betik 258 `OK` yanıtı saydı ve
-`dugum-2` sürecini `SIGKILL` ile durdurdu. Düğüm aynı kimlikle geri döndü.
+`YERLESIM=shard` ile yük sürerken betik 5.460 `OK` yanıtı saydı ve
+`dugum-4` sürecini `SIGKILL` ile durdurdu. Düğüm aynı kimlikle geri döndü.
 8.000 eklemenin tamamı `OK` aldı ve 8.000 `GET` beklenen metni döndürdü.
 
 İlk okumaları diğer kopya da karşılayabilirdi. Bu yüzden betik diğer dört
-düğümü durdurdu. İlk 258 kayıttan katalogda `dugum-2` üzerinde kopyası
-bulunan 168 kaydın **168'i de** yalnızca geri gelen düğümden doğru okundu.
+düğümü durdurdu. `katalog.log` dosyasına göre `dugum-4`, çökmeden önce
+onaylanan 5.460 kaydın 2.126’sını (%38,94) saklıyordu. Bu ID’ler shard
+haritasından hesapladığım listeyle birebir eşleşti. Yalnızca geri gelen
+düğüm çalışırken **2.126 kaydın tamamı** doğru okundu.
 
 #### T3 öncesi düğüm kurtarma provası (R=1)
 
